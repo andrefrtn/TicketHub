@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { AssistantQuotaError, assistantProvider, field, interpret, parseDraft, text } from "@/lib/assistant";
+import { AssistantQuotaError, assistantProvider, draftAssistantReply, field, interpret, parseDraft, readAssistantCommand, text } from "@/lib/assistant";
 import { attachmentLimits, categories, priorities, roles, statuses, ticketCopyLimit } from "@/lib/model";
-import { authenticate, auditLog, changePassword, changeTicketCopy, comment, confirmResolution, createCustomer, createOrganization, createPerson, createTicket, currentUser, demo, demoSession, detail, editCustomer, editOrganization, endSession, existingTicket, markTicketRead, rateTicket, readAttachment, reopenTicket, requestPasswordReset, resetPassword, saveContent, saveDepartment, savePolicy, sessionCookie, sessionSeconds, setAccountActive, snapshot, updateTicket } from "@/lib/store";
+import { applyAssistantCommand, authenticate, auditLog, changePassword, changeTicketCopy, comment, confirmResolution, createCustomer, createOrganization, createPerson, createTicket, currentUser, demo, demoSession, detail, editCustomer, editOrganization, endSession, existingTicket, markTicketRead, rateTicket, readAttachment, reopenTicket, requestPasswordReset, resetPassword, savedAssistantCommand, saveContent, saveDepartment, savePolicy, sessionCookie, sessionSeconds, setAccountActive, snapshot, updateTicket } from "@/lib/store";
 
 export const runtime = "nodejs";
 
@@ -209,6 +209,33 @@ export async function POST(request: NextRequest) {
       const report = text(data.report, 1, 3000);
       const key = text(data.key, 16, 64);
       if (!report || !key) return fail("Escreva um relato de até 3.000 caracteres");
+      const message = text(data.message, 1, 3000) ?? report;
+      const command = readAssistantCommand(message);
+      if (command && (user.role !== "cliente" || /\bth\s*-\s*\d+/i.test(message))) {
+        if (user.role === "cliente") return fail("Somente técnicos e administradores podem executar comandos de atendimento", 403);
+        if ("question" in command) return ok({ commandQuestion: command.question });
+        const saved = savedAssistantCommand(user, key, message);
+        if (saved === "duplicate") return fail("Já existe outro comando com este identificador", 409);
+        const reopened = Boolean(command.reopenReason);
+        if (saved) return ok({ command: saved, reopened });
+        if (rateLimited(`assistantCommand:${user.id}`, 20)) return fail("Aguarde um minuto para enviar outro comando", 429);
+        const current = detail(user, command.id)?.ticket;
+        if (!current) return fail("Chamado não encontrado", 404);
+        if (user.role === "tecnico" && current.assigneeId !== null && current.assigneeId !== user.id) {
+          return fail("O chamado está atribuído a outro técnico", 403);
+        }
+        const reply = command.reply && !command.verbatim ? await draftAssistantReply(command.reply) : command.reply;
+        const result = applyAssistantCommand(user, { ...command, reply }, key, message);
+        if (typeof result !== "string") return ok({ command: result, reopened });
+        if (result === "missing") return fail("Chamado não encontrado", 404);
+        if (result === "forbidden") return fail("Você não pode alterar este chamado", 403);
+        if (result === "finished") return fail("Este chamado já está finalizado", 409);
+        if (result === "duplicate") return fail("Já existe outro comando com este identificador", 409);
+        if (result === "solution") return ok({ commandQuestion: "Para finalizar, envie o código e informe a solução na mesma mensagem. Exemplo: Responda o chamado TH-0024 dizendo que o acesso foi restaurado e feche o chamado." });
+        if (result === "reopen") return fail("Envie um comando de reabertura com o motivo. Exemplo: Reabra o chamado TH-0024 porque o problema voltou.", 409);
+        if (result === "state") return fail("O chamado já está aberto", 409);
+        return fail("Não foi possível atualizar o chamado");
+      }
       const saved = existingTicket(user, key);
       if (saved) return ok({ ticket: saved });
       const provider = assistantProvider();

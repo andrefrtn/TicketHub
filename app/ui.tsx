@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type AnchorHTMLAttributes, type FormEvent, type ReactNode } from "react";
 import { categories, isFinished, isOverdue, priorities, roleNames, roles, ticketCode, ticketHref, type Customer, type Organization, type Person, type Role, type Snapshot, type Ticket } from "@/lib/model";
+import type { AssistantCommandReceipt } from "@/lib/assistant";
 import { AccountStatus, AuditPanel, DepartmentPanel, KnowledgePanel, PasswordDialog, RecoveryDialog, ReportsPanel, SlaPanel, TemplatesPanel } from "./operations";
 import { CustomerDialog, OrganizationDialog, StaffTicketForm } from "./staff-forms";
 import { defaultQueueFilters, QueueControls, type StatusFilter } from "./queue-controls";
@@ -335,7 +336,8 @@ export function Hub({ initial, initialView = "overview" }: { initial: Snapshot; 
   const descriptions: Record<View, string> = {
     overview: customer ? "Acompanhe suas solicitações e abra um novo chamado." : "Organize a fila, assuma chamados e acompanhe as respostas.",
     tickets: customer ? "Seus chamados e os que você acompanha em cópia." : "Acompanhe respostas e encontre o próximo chamado para atender.",
-    assistant: "Descreva o problema como você contaria para a equipe de suporte.",
+    assistant: customer ? "Descreva o problema como você contaria para a equipe de suporte."
+      : "Abra, responda ou atualize chamados pelo chat.",
     people: "Cadastre técnicos e administradores.",
     customers: "Cadastre e consulte os clientes da central de suporte.",
     organizations: "Cadastre as empresas que podem ser vinculadas aos clientes.",
@@ -647,18 +649,20 @@ function PersonDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
   </Modal>;
 }
 
-type Message = { id: number; author: "assistant" | "me"; text?: string; ticket?: Ticket };
+type Message = { id: number; author: "assistant" | "me"; text?: string; ticket?: Ticket; command?: AssistantCommandReceipt };
 const beginning: Message[] = [{ id: 0, author: "assistant", text: "O que aconteceu? Conte qual sistema ou equipamento foi afetado e o que você estava tentando fazer." }];
+const staffBeginning: Message[] = [{ id: 0, author: "assistant", text: "Você pode relatar um problema ou pedir para eu responder ou alterar o status de um chamado. Informe o código do chamado ao enviar um comando." }];
 const assistantPhases = {
   waiting: { label: "Aguardando seu relato", step: 0 },
-  processing: { label: "Entendendo o relato", step: 1 },
+  processing: { label: "Processando sua mensagem", step: 1 },
   clarifying: { label: "Aguardando mais detalhes", step: 1 },
   created: { label: "Chamado registrado", step: 2 },
+  command: { label: "Comando concluído", step: -1 },
   unavailable: { label: "Indisponível", step: -1 },
 } as const;
 
-function AssistantHeader({ phase, modeLabel, busy, onReset }: {
-  phase: keyof typeof assistantPhases; modeLabel?: string; busy: boolean; onReset?: () => void;
+function AssistantHeader({ phase, modeLabel, busy, staff, onReset }: {
+  phase: keyof typeof assistantPhases; modeLabel?: string; busy: boolean; staff: boolean; onReset?: () => void;
 }) {
   const { label, step } = assistantPhases[phase];
   return <header className="chat-header" data-phase={phase}>
@@ -666,20 +670,20 @@ function AssistantHeader({ phase, modeLabel, busy, onReset }: {
       <div className="assistant-mascot" aria-hidden="true">
         <Icon name="capybara" />
         <span className="assistant-indicator">
-          {phase === "created" ? <Icon name="check" /> : <span className="assistant-indicator-dot" />}
+          {phase === "created" || phase === "command" ? <Icon name="check" /> : <span className="assistant-indicator-dot" />}
         </span>
       </div>
       <div className="assistant-header-copy">
         <h2>Assistente IA</h2>
         {modeLabel && <small>{modeLabel}</small>}
-        <span className="assistant-status" role="status">{label}</span>
+        <span className="assistant-status" role="status">{staff && phase === "waiting" ? "Aguardando sua mensagem" : label}</span>
       </div>
       {onReset && <button className="button outline" disabled={busy} onClick={onReset}>Nova conversa</button>}
     </div>
-    <ol className="assistant-steps" role="list" aria-label="Etapas da triagem">
+    {step >= 0 && <ol className="assistant-steps" role="list" aria-label="Etapas da triagem">
       {["Relato", "Triagem", "Chamado"].map((name, index) => <li key={name} aria-current={step === index ? "step" : undefined}
         data-done={step > index || undefined}>{name}</li>)}
-    </ol>
+    </ol>}
   </header>;
 }
 
@@ -687,7 +691,9 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
   snapshot: Snapshot; onOpen: (id: number) => void; refresh: () => Promise<void>;
   onSubmitTicket: () => void; onTicketCreated: (id: number) => void;
 }) {
-  const [messages, setMessages] = useState(beginning);
+  const staff = snapshot.user.role !== "cliente";
+  const initialMessages = staff ? staffBeginning : beginning;
+  const [messages, setMessages] = useState(initialMessages);
   const [input, setInput] = useState("");
   const [context, setContext] = useState("");
   const [busy, setBusy] = useState(false);
@@ -695,13 +701,14 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
   const request = useRef<{ report: string; key: string } | null>(null);
   const sequence = useRef(0);
   const area = useRef<HTMLDivElement>(null);
-  const enabled = snapshot.aiConfigured || snapshot.demo;
+  const enabled = staff || snapshot.aiConfigured || snapshot.demo;
   const modeLabel = snapshot.aiProvider === "ollama" ? "Modelo local"
     : snapshot.aiProvider === "groq" ? "GroqCloud"
       : !snapshot.aiConfigured && snapshot.demo ? "Triagem simulada" : undefined;
   const latest = messages.at(-1);
   const processing = busy && latest?.author === "me";
-  const phase = !enabled ? "unavailable" : processing ? "processing" : latest?.ticket ? "created" : context ? "clarifying" : "waiting";
+  const phase = !enabled ? "unavailable" : processing ? "processing" : latest?.ticket ? "created"
+    : latest?.command ? "command" : context ? "clarifying" : "waiting";
 
   useEffect(() => {
     if (area.current) area.current.scrollTop = area.current.scrollHeight;
@@ -724,11 +731,25 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
     setError("");
     onSubmitTicket();
     try {
-      const result = await api<{ question: string } | { ticket: Ticket }>({ action: "assistant", report, key: request.current.key });
+      const result = await api<{ question: string } | { ticket: Ticket } | { command: AssistantCommandReceipt; reopened: boolean } | { commandQuestion: string }>({
+        action: "assistant", report, message: inputText, key: request.current.key,
+      });
       const id = ++sequence.current;
       if ("question" in result) {
         setContext(report);
         setMessages((items) => [...items, { id, author: "assistant", text: result.question }]);
+      } else if ("commandQuestion" in result) {
+        setMessages((items) => [...items, { id, author: "assistant", text: result.commandQuestion }]);
+      } else if ("command" in result) {
+        const { command } = result;
+        const code = ticketCode(command.id);
+        const resultText = result.reopened ? `${code} foi reaberto. Status atualizado para ${command.status}.`
+          : command.replied
+          ? `Resposta publicada no chamado ${code}.${command.statusChanged ? ` Status atualizado para ${command.status}.` : ""}`
+          : command.statusChanged ? `${code} agora está com status ${command.status}.`
+            : `${code} já estava com status ${command.status}.`;
+        setMessages((items) => [...items, { id, author: "assistant", text: resultText, command }]);
+        try { await refresh(); } catch { setError("O comando foi concluído. Recarregue a página para atualizar a fila."); }
       } else {
         setContext("");
         setMessages((items) => [...items, { id, author: "assistant", ticket: result.ticket }]);
@@ -747,8 +768,8 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
 
   return <div className="assistant-layout">
     <section className="panel chat-panel" aria-label="Conversa com o assistente">
-      <AssistantHeader phase={phase} modeLabel={modeLabel} busy={busy} onReset={messages.length > 1 ? () => {
-        setMessages(beginning);
+      <AssistantHeader phase={phase} modeLabel={modeLabel} busy={busy} staff={staff} onReset={messages.length > 1 ? () => {
+        setMessages(initialMessages);
         setContext("");
         setInput("");
         setError("");
@@ -758,6 +779,7 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
         {messages.map((message) => <div className={`message ${message.author}`} key={message.id}>
           <small>{message.author === "assistant" ? <><Icon name="capybara" />Assistente IA</> : "Você"}</small>
           {message.text && <p>{message.text}</p>}
+          {message.command && <TicketLink id={message.command.id} onOpen={onOpen} className="chat-link">Ver chamado <Icon name="arrow" /></TicketLink>}
           {message.ticket && <TicketReceipt className="chat-receipt" ticket={message.ticket}>
             <TicketLink id={message.ticket.id} onOpen={onOpen} className="chat-link">Acompanhar chamado <Icon name="arrow" /></TicketLink>
           </TicketReceipt>}
@@ -766,15 +788,21 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
       </div>
       <form className="composer" onSubmit={submit}>
         {error && <p className="error" role="alert">{error}</p>}
-        <div><textarea aria-label="Descreva o problema" rows={2} placeholder="Descreva o que aconteceu" maxLength={3000} value={input} disabled={!enabled || busy} onChange={(event) => setInput(event.target.value)} />
-          <button className="button primary" type="submit" aria-label="Enviar relato" disabled={!enabled || busy || !input.trim()}><Icon name="send" /></button></div>
-        <small>{enabled ? "O chamado é aberto assim que o relato estiver completo. Evite incluir senhas." : "Abra um chamado pelo formulário enquanto o assistente estiver indisponível."}</small>
+        <div><textarea aria-label={staff ? "Escreva sua mensagem" : "Descreva o problema"} rows={2} placeholder={staff ? "Digite um relato ou um comando" : "Descreva o que aconteceu"} maxLength={3000} value={input} disabled={!enabled || busy} onChange={(event) => setInput(event.target.value)} />
+          <button className="button primary" type="submit" aria-label={staff ? "Enviar mensagem" : "Enviar relato"} disabled={!enabled || busy || !input.trim()}><Icon name="send" /></button></div>
+        <small>{staff ? "As respostas enviadas pelo assistente ficam visíveis ao cliente." : enabled ? "O chamado é aberto assim que o relato estiver completo. Evite incluir senhas." : "Abra um chamado pelo formulário enquanto o assistente estiver indisponível."}</small>
       </form>
     </section>
-    <aside className="panel chat-guide"><h2>O que incluir no relato</h2>
+    {staff ? <aside className="panel chat-guide"><h2>Comandos de atendimento</h2>
+      <ol>
+        <li>Responda o chamado TH-0024 dizendo que o acesso foi restaurado e feche o chamado.</li>
+        <li>Coloque o chamado TH-0024 como em atendimento.</li>
+        <li>Reabra o chamado TH-0024 porque o problema voltou.</li>
+      </ol>
+    </aside> : <aside className="panel chat-guide"><h2>O que incluir no relato</h2>
       <ol><li>O sistema ou equipamento afetado</li><li>O que você tentou fazer</li><li>A mensagem de erro, se houver</li></ol>
       <div className="example"><b>Exemplo</b><p>Minha VPN cai quando entro em uma reunião. Começou hoje de manhã e só acontece no notebook da empresa.</p>
         <button className="chat-link" onClick={() => setInput("Minha VPN cai quando entro em uma reunião. Começou hoje de manhã e só acontece no notebook da empresa.")} disabled={!enabled || busy}>Usar exemplo <Icon name="arrow" /></button></div>
-    </aside>
+    </aside>}
   </div>;
 }

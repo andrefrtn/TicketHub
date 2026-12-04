@@ -59,6 +59,8 @@ const env = {
   ...process.env,
   NEXT_TELEMETRY_DISABLED: "1",
   OPENAI_API_KEY: "",
+  GROQ_API_KEY: "",
+  TICKETHUB_AI_PROVIDER: "",
   TICKETHUB_DEMO: "1",
   TICKETHUB_DB: database,
   TICKETHUB_BASE_URL: base,

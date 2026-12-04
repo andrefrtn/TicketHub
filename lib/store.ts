@@ -2,7 +2,7 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypt
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { assistantProvider } from "./assistant";
+import { assistantProvider, type AssistantCommand, type AssistantCommandReceipt } from "./assistant";
 import { demoAccounts, isFinished, ticketCode, ticketCopyLimit, ticketHref, type Article, type Attachment, type Customer, type CustomerFields, type Department, type Draft, type Event, type Organization, type Person, type Priority, type ReplyTemplate, type Role, type SlaPolicy, type Snapshot, type StaffTicketFields, type Ticket, type TicketDetail } from "./model";
 import { createOperationsTables, initializeOperations, operationColumns } from "./operations-schema";
 
@@ -369,18 +369,21 @@ export function comment(user: Person, id: number, body: string, internal = false
     if (internal) {
       addEvent(db, id, user.id, "note", body, at);
     } else {
-      addEvent(db, id, user.id, "comment", body, at);
       if (user.role === "cliente") {
+        addEvent(db, id, user.id, "comment", body, at);
         updateAfterCustomerReply(db, ticket, user.id, at);
         for (const email of copyAddresses(db, id)) queueCopyMail(db, id, email, "Nova resposta do cliente", body);
       }
-      else {
-        db.prepare("UPDATE tickets SET updated_at=?,first_reply_at=COALESCE(first_reply_at,?) WHERE id=?").run(at, at, id);
-        queueTicketMail(db, id, "Nova resposta", body);
-      }
+      else addStaffReply(db, user.id, id, body, at);
     }
     return true;
   });
+}
+
+function addStaffReply(db: DatabaseSync, actor: number, id: number, body: string, at: string) {
+  addEvent(db, id, actor, "comment", body, at);
+  db.prepare("UPDATE tickets SET updated_at=?,first_reply_at=COALESCE(first_reply_at,?) WHERE id=?").run(at, at, id);
+  queueTicketMail(db, id, "Nova resposta", body);
 }
 
 function updateAfterCustomerReply(db: DatabaseSync, ticket: Ticket, actor: number, at: string) {
@@ -405,52 +408,103 @@ export function updateTicket(user: Person, id: number, patch: TicketChanges | { 
   const db = database();
   return atomic(db, () => {
     const current = readTicket(db, id, user);
-    if (!current) return "missing";
-    const finalizing = "finalize" in patch;
-    const changes: TicketChanges = finalizing ? {
-      status: "Fechado", priority: current.priority, assigneeId: current.assigneeId ?? (user.role === "tecnico" ? user.id : null),
-      resolution: patch.resolution,
-    } : patch;
-    if (user.role === "cliente" || (user.role === "tecnico" && (
-      (current.assigneeId !== null && current.assigneeId !== user.id) ||
-      (changes.assigneeId !== null && changes.assigneeId !== user.id) ||
-      (current.assigneeId === null && changes.assigneeId !== user.id)
-    ))) return "forbidden";
-    if (finalizing && isFinished(current.status)) return current.status === "Fechado" ? "ok" : "finished";
-    const assignee = changes.assigneeId === null ? null : db.prepare("SELECT name,active FROM people WHERE id=? AND role='tecnico' AND (is_demo=0 OR ?=1)").get(changes.assigneeId, Number(demo));
-    if (changes.assigneeId !== null && (!assignee || (!assignee.active && changes.assigneeId !== current.assigneeId))) return "invalid";
-    const changingDepartment = changes.department !== undefined && changes.department !== current.department;
-    if (changingDepartment && user.role !== "admin") return "forbidden";
-    const department = changingDepartment && changes.department ? db.prepare("SELECT id FROM departments WHERE name=?").get(changes.department) : null;
-    if (changingDepartment && changes.department && !department) return "department";
-    const finished = isFinished(changes.status);
-    const wasFinished = isFinished(current.status);
-    if (wasFinished && !finished) return "reopen";
-    if (finished && !wasFinished && !changes.resolution) return "solution";
-    const newSolution = finished && !current.resolution ? changes.resolution : undefined;
-
-    const log = [];
-    if (current.status !== changes.status) log.push(`Status: ${current.status} → ${changes.status}`);
-    if (current.priority !== changes.priority) log.push(`Prioridade: ${current.priority} → ${changes.priority}`);
-    if (current.assigneeId !== changes.assigneeId) log.push(assignee ? `Responsável: ${assignee.name}` : "Removeu o responsável");
-    if (changingDepartment) log.push(`Departamento: ${changes.department || "Sem departamento"}`);
-    if (!log.length) return "ok";
-    const at = new Date().toISOString();
-    const waiting = changes.status === "Aguardando cliente" ? current.waitingSince ?? at : null;
-    const resolutionDue = waiting ? current.resolutionDueAt : extendDeadline(current, at);
-    db.prepare(`UPDATE tickets SET status=?,priority=?,assignee_id=?,updated_at=?,waiting_since=?,resolution_due_at=?,
-      resolution=?,resolved_at=?,first_reply_at=? WHERE id=?`).run(changes.status, changes.priority, changes.assigneeId, at, waiting, resolutionDue,
-      newSolution ?? current.resolution,
-      finished && !wasFinished ? at : current.resolvedAt,
-      finished && !wasFinished ? current.firstReplyAt ?? at : current.firstReplyAt, id);
-    if (changingDepartment) db.prepare("UPDATE tickets SET department_id=?,department=NULL WHERE id=?").run(department ? Number(department.id) : null, id);
-    addEvent(db, id, user.id, "event", log.join(" · "), at);
-    if (newSolution) {
-      addEvent(db, id, user.id, "comment", `Solução: ${newSolution}`, at);
-      queueTicketMail(db, id, changes.status === "Fechado" ? "Chamado finalizado" : "Chamado resolvido", newSolution);
-    } else if (current.status !== changes.status) queueTicketMail(db, id, "Status atualizado", `O chamado está com status: ${changes.status}.`);
-    return "ok";
+    return current ? applyTicketChanges(db, user, current, patch) : "missing";
   });
+}
+
+function applyTicketChanges(db: DatabaseSync, user: Person, current: Ticket,
+  patch: TicketChanges | { finalize: true; resolution?: string }, publicSolution?: string) {
+  const { id } = current;
+  const finalizing = "finalize" in patch;
+  const changes: TicketChanges = finalizing ? {
+    status: "Fechado", priority: current.priority, assigneeId: current.assigneeId ?? (user.role === "tecnico" ? user.id : null),
+    resolution: patch.resolution,
+  } : patch;
+  if (user.role === "cliente" || (user.role === "tecnico" && (
+    (current.assigneeId !== null && current.assigneeId !== user.id) ||
+    (changes.assigneeId !== null && changes.assigneeId !== user.id) ||
+    (current.assigneeId === null && changes.assigneeId !== user.id)
+  ))) return "forbidden";
+  if (finalizing && isFinished(current.status)) return current.status === "Fechado" ? "ok" : "finished";
+  const assignee = changes.assigneeId === null ? null : db.prepare("SELECT name,active FROM people WHERE id=? AND role='tecnico' AND (is_demo=0 OR ?=1)").get(changes.assigneeId, Number(demo));
+  if (changes.assigneeId !== null && (!assignee || (!assignee.active && changes.assigneeId !== current.assigneeId))) return "invalid";
+  const changingDepartment = changes.department !== undefined && changes.department !== current.department;
+  if (changingDepartment && user.role !== "admin") return "forbidden";
+  const department = changingDepartment && changes.department ? db.prepare("SELECT id FROM departments WHERE name=?").get(changes.department) : null;
+  if (changingDepartment && changes.department && !department) return "department";
+  const finished = isFinished(changes.status);
+  const wasFinished = isFinished(current.status);
+  if (wasFinished && !finished) return "reopen";
+  if (finished && !wasFinished && !changes.resolution) return "solution";
+  const newSolution = finished && !current.resolution ? changes.resolution : undefined;
+
+  const log = [];
+  if (current.status !== changes.status) log.push(`Status: ${current.status} → ${changes.status}`);
+  if (current.priority !== changes.priority) log.push(`Prioridade: ${current.priority} → ${changes.priority}`);
+  if (current.assigneeId !== changes.assigneeId) log.push(assignee ? `Responsável: ${assignee.name}` : "Removeu o responsável");
+  if (changingDepartment) log.push(`Departamento: ${changes.department || "Sem departamento"}`);
+  if (!log.length) return "ok";
+  const at = new Date().toISOString();
+  const waiting = changes.status === "Aguardando cliente" ? current.waitingSince ?? at : null;
+  const resolutionDue = waiting ? current.resolutionDueAt : extendDeadline(current, at);
+  db.prepare(`UPDATE tickets SET status=?,priority=?,assignee_id=?,updated_at=?,waiting_since=?,resolution_due_at=?,
+    resolution=?,resolved_at=?,first_reply_at=? WHERE id=?`).run(changes.status, changes.priority, changes.assigneeId, at, waiting, resolutionDue,
+    newSolution ?? current.resolution,
+    finished && !wasFinished ? at : current.resolvedAt,
+    finished && !wasFinished ? current.firstReplyAt ?? at : current.firstReplyAt, id);
+  if (changingDepartment) db.prepare("UPDATE tickets SET department_id=?,department=NULL WHERE id=?").run(department ? Number(department.id) : null, id);
+  addEvent(db, id, user.id, "event", log.join(" · "), at);
+  if (newSolution) {
+    addEvent(db, id, user.id, "comment", publicSolution ?? `Solução: ${newSolution}`, at);
+    queueTicketMail(db, id, changes.status === "Fechado" ? "Chamado finalizado" : "Chamado resolvido", newSolution);
+  } else if (current.status !== changes.status) queueTicketMail(db, id, "Status atualizado", `O chamado está com status: ${changes.status}.`);
+  return "ok";
+}
+
+export function savedAssistantCommand(user: Person, key: string, report: string, db = database()) {
+  const row = db.prepare("SELECT ticket_id,request_hash,status,replied,status_changed FROM assistant_commands WHERE actor_id=? AND request_key=?").get(user.id, key);
+  if (!row) return null;
+  if (row.request_hash !== hashToken(report)) return "duplicate" as const;
+  return { id: Number(row.ticket_id), status: row.status as Ticket["status"],
+    replied: Boolean(row.replied), statusChanged: Boolean(row.status_changed) } satisfies AssistantCommandReceipt;
+}
+
+export function applyAssistantCommand(user: Person, command: AssistantCommand, key: string, report: string) {
+  if (user.role === "cliente") return "forbidden";
+  const db = database();
+  return atomic(db, () => {
+    const saved = savedAssistantCommand(user, key, report, db);
+    if (saved) return saved;
+    const { id } = command;
+    const current = readTicket(db, id, user);
+    if (!current) return "missing";
+    const receipt = command.reopenReason
+      ? reopenTicketInTransaction(db, user, current, command.reopenReason)
+      : applyAssistantTicketUpdate(db, user, current, command);
+    if (typeof receipt === "string") return receipt;
+    db.prepare("INSERT INTO assistant_commands(actor_id,request_key,ticket_id,request_hash,status,replied,status_changed) VALUES(?,?,?,?,?,?,?)")
+      .run(user.id, key, id, hashToken(report), receipt.status, Number(receipt.replied), Number(receipt.statusChanged));
+    return receipt;
+  });
+}
+
+function applyAssistantTicketUpdate(db: DatabaseSync, user: Person, current: Ticket, command: AssistantCommand) {
+  const { id, status, reply } = command;
+  if (user.role === "tecnico" && current.assigneeId !== null && current.assigneeId !== user.id) return "forbidden";
+  const statusChanged = status !== undefined && current.status !== status;
+  const recordingSolution = statusChanged && isFinished(status) && !isFinished(current.status);
+  if (recordingSolution && (!reply || reply.length < 8)) return "solution";
+  if (reply && isFinished(current.status) && status === current.status) return "finished";
+  if (statusChanged) {
+    const result = applyTicketChanges(db, user, current, {
+      status, priority: current.priority,
+      assigneeId: current.assigneeId ?? (user.role === "tecnico" ? user.id : null),
+      resolution: recordingSolution ? reply : undefined,
+    }, recordingSolution ? reply : undefined);
+    if (result !== "ok") return result;
+  }
+  if (reply && (!recordingSolution || current.resolution)) addStaffReply(db, user.id, id, reply, new Date().toISOString());
+  return { id, status: status ?? current.status, replied: Boolean(reply), statusChanged };
 }
 
 export function reopenTicket(user: Person, id: number, reason: string) {
@@ -458,19 +512,24 @@ export function reopenTicket(user: Person, id: number, reason: string) {
   return atomic(db, () => {
     const ticket = readTicket(db, id, user);
     if (!ticket) return "missing";
-    if (user.role === "cliente" && !ticket.viewerOwns) return "forbidden";
-    if (user.role === "tecnico" && ticket.assigneeId !== user.id) return "forbidden";
-    if (!isFinished(ticket.status)) return "state";
-    const at = new Date().toISOString();
-    const due = deadlines(db, ticket.priority, at);
-    const nextStatus = ticket.assigneeId ? "Em atendimento" : "Aberto";
-    db.prepare(`UPDATE tickets SET status=?,updated_at=?,resolution=NULL,resolved_at=NULL,first_reply_at=NULL,sla_started_at=?,
-      response_due_at=?,resolution_due_at=?,waiting_since=NULL,escalated_at=NULL,rating=NULL,rating_comment=NULL WHERE id=?`)
-      .run(nextStatus, at, at, due.response, due.resolution, id);
-    addEvent(db, id, user.id, "event", `Reabriu o chamado: ${reason}`, at);
-    queueTicketMail(db, id, "Chamado reaberto", reason);
-    return "ok";
+    const result = reopenTicketInTransaction(db, user, ticket, reason);
+    return typeof result === "string" ? result : "ok";
   });
+}
+
+function reopenTicketInTransaction(db: DatabaseSync, user: Person, ticket: Ticket, reason: string) {
+  if (user.role === "cliente" && !ticket.viewerOwns) return "forbidden";
+  if (user.role === "tecnico" && ticket.assigneeId !== user.id) return "forbidden";
+  if (!isFinished(ticket.status)) return "state";
+  const at = new Date().toISOString();
+  const due = deadlines(db, ticket.priority, at);
+  const status = ticket.assigneeId ? "Em atendimento" : "Aberto";
+  db.prepare(`UPDATE tickets SET status=?,updated_at=?,resolution=NULL,resolved_at=NULL,first_reply_at=NULL,sla_started_at=?,
+    response_due_at=?,resolution_due_at=?,waiting_since=NULL,escalated_at=NULL,rating=NULL,rating_comment=NULL WHERE id=?`)
+    .run(status, at, at, due.response, due.resolution, ticket.id);
+  addEvent(db, ticket.id, user.id, "event", `Reabriu o chamado: ${reason}`, at);
+  queueTicketMail(db, ticket.id, "Chamado reaberto", reason);
+  return { id: ticket.id, status, replied: false, statusChanged: true } satisfies AssistantCommandReceipt;
 }
 
 export function rateTicket(user: Person, id: number, score: number, feedback: string | null) {

@@ -38,6 +38,12 @@ export function createOperationsTables(db: DatabaseSync) {
       seen_reply_id INTEGER NOT NULL REFERENCES events(id), PRIMARY KEY(ticket_id,person_id)
     );
     CREATE INDEX IF NOT EXISTS events_last_reply ON events(ticket_id,kind,id);
+    CREATE TABLE IF NOT EXISTS assistant_commands (
+      actor_id INTEGER NOT NULL REFERENCES people(id), request_key TEXT NOT NULL,
+      ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+      request_hash TEXT NOT NULL, status TEXT NOT NULL, replied INTEGER NOT NULL, status_changed INTEGER NOT NULL,
+      PRIMARY KEY(actor_id,request_key)
+    );
     CREATE TABLE IF NOT EXISTS reply_templates (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS admin_audit (
       id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL REFERENCES people(id), action TEXT NOT NULL, created_at TEXT NOT NULL
