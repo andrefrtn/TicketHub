@@ -1,4 +1,4 @@
-import { categories, priorities, statuses, ticketCode, type Draft, type Status } from "./model";
+import { categories, isFinished, priorities, statuses, ticketCode, type Draft, type Priority, type Status, type TicketDetail } from "./model";
 
 export type AssistantResult = { question: string } | { draft: Draft };
 
@@ -35,24 +35,42 @@ export function parseDraft(data: Record<string, unknown>): Draft | null {
   return { title, description, priority: data.priority, category: data.category };
 }
 
-export type AssistantCommand = { id: number; reply?: string; status?: Status; verbatim?: boolean; reopenReason?: string };
+export type AssistantCommand = {
+  id: number; reply?: string; status?: Status; verbatim?: boolean; reopenReason?: string;
+  assume?: boolean; note?: string; priority?: Priority; department?: string;
+};
 export type AssistantCommandReceipt = { id: number; status: Status; replied: boolean; statusChanged: boolean };
+type AssistantLookup = { kind: "summary"; id: number } | { kind: "copy"; id: number; email: string }
+  | { kind: "attention"; mine: boolean; replies: boolean; overdue: boolean; matchAll: boolean };
 
-function normalize(value: string) {
+export function normalizeAssistantText(value: string) {
   return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 }
 
-export function readAssistantCommand(message: string): AssistantCommand | { question: string } | null {
+export function readAssistantCommand(message: string): AssistantCommand | AssistantLookup | { question: string } | null {
   const report = message.normalize("NFC");
-  const normalized = normalize(report);
+  const normalized = normalizeAssistantText(report);
   const replyIntent = /^(?:responda|responder|envie uma resposta|publique uma resposta|adicione uma resposta)\b/;
   const statusIntent = /^(?:coloque|colocar|mude|mudar|altere|alterar|atualize|atualizar|marque|defina|passe|feche|fechar|finalize|finalizar|encerre|resolva|reabra|reabrir)\b/;
   const command = normalized.replace(/^(?:(?:por favor|voce pode|poderia|pode)[:,]?\s+)+/, "");
+  const summary = /^(?:resuma|resumir|faca um resumo|me de um resumo|de um resumo)\b/.test(command);
+  const assume = /^(?:assuma|assumir|atribua|atribuir)\b/.test(command);
+  const note = /^(?:adicione|adicionar|registre|registrar|escreva|anote|inclua)\s+(?:uma\s+)?nota interna\b/.test(command);
+  const transfer = /^(?:transfira|transferir|encaminhe|encaminhar|mova)\b/.test(command);
+  const copy = /^(?:coloque|colocar|adicione|adicionar|inclua|incluir)\b.*\bem copia\b/.test(command);
+  const attention = /^(?:mostre|mostra|liste|listar|exiba|quais sao)\b.*\bchamados\b/.test(command);
+  if (attention) {
+    const replies = /\b(?:novas respostas|respostas novas|respostas nao lidas|novas mensagens)\b/.test(command);
+    const overdue = /\b(?:sla vencido|sla atrasado|slaus? vencidos|em atraso|atrasados)\b/.test(command);
+    if (!replies && !overdue) return { question: "Informe se devo listar os chamados com novas respostas, SLA vencido ou ambos." };
+    return { kind: "attention", mine: /\bmeus chamados\b/.test(command), replies, overdue,
+      matchAll: replies && overdue && !/\bou\b/.test(command) };
+  }
   if (/^th\s*-\s*\d+[.!?]?$/.test(command)) {
-    return { question: "Junto com o código, diga qual resposta publicar ou qual status aplicar." };
+    return { question: "Junto com o código, diga o que devo fazer com o chamado." };
   }
   const wantsReply = replyIntent.test(command);
-  if (!wantsReply && !statusIntent.test(command)) return null;
+  if (!wantsReply && !statusIntent.test(command) && !summary && !assume && !note && !transfer && !copy) return null;
 
   const references = [...command.matchAll(/\bth\s*-\s*(\d+)\b/g)];
   const ids = new Set(references.map((match) => Number(match[1])));
@@ -61,14 +79,44 @@ export function readAssistantCommand(message: string): AssistantCommand | { ques
     return { question: "Informe o código de um chamado por mensagem, por exemplo TH-0024." };
   }
 
+  const referenceEnd = normalized.search(/\bth\s*-\s*\d+\b/) + references[0][0].length;
+  const tail = report.slice(referenceEnd);
+  const plainTail = normalizeAssistantText(tail).replace(/[.!?]+$/, "").trim();
+  if (summary) return { kind: "summary", id };
+  if (assume) {
+    const mine = /^(?:para mim|pra mim|por mim)$/.test(plainTail);
+    if (!mine && (plainTail || /^(?:atribua|atribuir)\b/.test(command))) {
+      return { question: "Use o comando Assuma o chamado para atribuí-lo à sua conta de técnico." };
+    }
+    return { id, assume: true };
+  }
+  if (note) {
+    const start = /^[\s,]*(?:(?:dizendo|informando|registrando|que)(?:\s+que)?\s+|:\s*)/.exec(normalizeAssistantText(tail));
+    const body = start && text(tail.slice(start[0].length), 1, 2000);
+    return body ? { id, note: body } : { question: "Informe o conteúdo da nota interna depois do código do chamado." };
+  }
+  if (copy) {
+    const emails = report.match(/[^\s@<>(),;:"]+@(?:[a-z\d-]+\.)+[a-z\d-]+\b/gi);
+    return emails?.length === 1 ? { kind: "copy", id, email: emails[0] }
+      : { question: "Informe o e-mail de uma pessoa por vez para incluí-la em cópia." };
+  }
+  if (transfer) {
+    const prefix = /^\s+para\s+(?:(?:o\s+)?departamento\s+)?/.exec(normalizeAssistantText(tail));
+    const department = prefix && text(tail.slice(prefix[0].length).replace(/[.!?]+$/, ""), 2, 100);
+    return department ? { id, department } : { question: "Informe para qual departamento devo transferir o chamado." };
+  }
+  if (!wantsReply && /\bprioridade\b/.test(command)) {
+    const requested = plainTail.replace(/^(?:(?:para|como)\s+)?(?:com\s+)?prioridade\s+(?:para\s+)?|^(?:para|como)\s+/, "");
+    const priority = priorities.find((value) => requested === normalizeAssistantText(value));
+    return priority ? { id, priority } : { question: `Qual prioridade devo aplicar? As opções são ${priorities.join(", ")}.` };
+  }
+
   const finish = /\s+(?:e\s+)?(?:feche|finalize|encerre)(?:\s+(?:o\s+)?(?:chamado|ticket))?(?:\s+th\s*-\s*\d+)?[.!?]?$/;
   const solutionChange = wantsReply ? finish.exec(command) : null;
-  const [reference] = references;
-  const requestedStatus = command.slice(reference.index + reference[0].length).replace(/[.!?]+$/, "")
-    .trim().replace(/^(?:como|para|com status(?: de)?)\s+/, "");
+  const requestedStatus = plainTail.replace(/^(?:como|para|com status(?: de)?)\s+/, "");
   const status = solutionChange || /^(?:feche|fechar|finalize|finalizar|encerre)\b/.test(command) ? "Fechado"
     : /^resolva\b/.test(command) ? "Resolvido"
-      : wantsReply ? undefined : statuses.find((value) => requestedStatus === normalize(value));
+      : wantsReply ? undefined : statuses.find((value) => requestedStatus === normalizeAssistantText(value));
   if (/^(?:reabra|reabrir)\b/.test(command)) {
     const start = /\bth\s*-\s*\d+\b[\s,]*(?:(?:porque|pois|por conta de|com o motivo)\s+|(?:motivo\s*)?:\s*)/.exec(normalized);
     const reopenReason = start && text(report.slice(start.index + start[0].length), 5, 1000);
@@ -90,8 +138,31 @@ export function readAssistantCommand(message: string): AssistantCommand | { ques
   return { id, status };
 }
 
+export function summarizeAssistantTicket({ ticket, events }: TicketDetail) {
+  const excerpt = (value: string, limit = 360) => {
+    const line = value.replace(/\s+/g, " ").trim();
+    return line.length <= limit ? line : `${line.slice(0, limit - 1).trimEnd()}…`;
+  };
+  const lastReply = events.findLast((event) => event.kind === "comment");
+  const lastNote = events.findLast((event) => event.kind === "note");
+  const previousReply = events.findLast((event) => event.kind === "comment" && event.id !== lastReply?.id);
+  const pending = isFinished(ticket.status) ? "Atendimento finalizado."
+    : ticket.status === "Aguardando cliente" ? "Aguardando retorno do cliente."
+      : ticket.assignee ? `Atendimento com ${ticket.assignee}.` : "Aguardando um técnico responsável.";
+  return [
+    `${ticketCode(ticket.id)} · ${ticket.title}`,
+    `Problema: ${excerpt(ticket.description)}`,
+    `Status: ${ticket.status} · Prioridade: ${ticket.priority}`,
+    ticket.resolution && `Solução registrada: ${excerpt(ticket.resolution)}`,
+    previousReply && `Resposta anterior de ${previousReply.author}: ${excerpt(previousReply.body)}`,
+    lastReply && `Última resposta de ${lastReply.author}: ${excerpt(lastReply.body)}`,
+    lastNote && `Última nota interna de ${lastNote.author}: ${excerpt(lastNote.body)}`,
+    `Situação: ${pending}`,
+  ].filter(Boolean).join("\n");
+}
+
 function localDraft(report: string): AssistantResult {
-  const normalized = normalize(report);
+  const normalized = normalizeAssistantText(report);
   if (normalized.replace(/[^a-z0-9]+/g, " ").trim().length < 14 || normalized.trim().split(/\s+/).length < 3) {
     return { question: "Qual equipamento ou sistema foi afetado e o que aconteceu quando você tentou usar?" };
   }

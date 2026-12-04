@@ -489,16 +489,24 @@ export function applyAssistantCommand(user: Person, command: AssistantCommand, k
 }
 
 function applyAssistantTicketUpdate(db: DatabaseSync, user: Person, current: Ticket, command: AssistantCommand) {
-  const { id, status, reply } = command;
+  const { id, reply, assume, note, priority, department } = command;
+  if (note) {
+    addEvent(db, id, user.id, "note", note, new Date().toISOString());
+    return { id, status: current.status, replied: false, statusChanged: false };
+  }
+  if (assume && (user.role !== "tecnico" || (current.assigneeId !== null && current.assigneeId !== user.id))) return "forbidden";
+  if (assume && isFinished(current.status)) return "finished";
   if (user.role === "tecnico" && current.assigneeId !== null && current.assigneeId !== user.id) return "forbidden";
+  if (priority && user.role === "tecnico" && current.assigneeId === null) return "unassigned";
+  const status = assume ? "Em atendimento" : command.status;
   const statusChanged = status !== undefined && current.status !== status;
   const recordingSolution = statusChanged && isFinished(status) && !isFinished(current.status);
   if (recordingSolution && (!reply || reply.length < 8)) return "solution";
   if (reply && isFinished(current.status) && status === current.status) return "finished";
-  if (statusChanged) {
+  if (statusChanged || assume || priority || department) {
     const result = applyTicketChanges(db, user, current, {
-      status, priority: current.priority,
-      assigneeId: current.assigneeId ?? (user.role === "tecnico" ? user.id : null),
+      status: status ?? current.status, priority: priority ?? current.priority, department,
+      assigneeId: current.assigneeId ?? (status && user.role === "tecnico" ? user.id : null),
       resolution: recordingSolution ? reply : undefined,
     }, recordingSolution ? reply : undefined);
     if (result !== "ok") return result;

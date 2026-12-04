@@ -206,6 +206,44 @@ await assistantCommand(admin, `Responda o chamado ${unassignedCode} dizendo que 
 const reopenUnassigned = `Reabra o chamado ${unassignedCode}: a falha reapareceu.`;
 await assistantCommand(tech, reopenUnassigned, randomUUID(), 403);
 assert.equal((await assistantCommand(admin, reopenUnassigned)).command.status, "Aberto");
+await assistantCommand(admin, `Assuma o ${unassignedCode} para mim`, randomUUID(), 403);
+await assistantCommand(outsideTech, `Assuma o ${code} para mim`, randomUUID(), 403);
+await assistantCommand(tech, `Assuma o ${unassignedCode} para mim`);
+assert.equal((await call({ cookie: tech, id: unassigned.id })).ticket.assigneeId, staffSnapshot.user.id);
+assert.equal((await call({ cookie: tech, id: unassigned.id })).ticket.status, "Em atendimento");
+await assistantCommand(tech, `Mude a prioridade do ${unassignedCode} para alta`);
+assert.equal((await call({ cookie: tech, id: unassigned.id })).ticket.priority, "Alta");
+await assistantCommand(tech, `Transfira o ${unassignedCode} para Infraestrutura`, randomUUID(), 403);
+await assistantCommand(admin, `Transfira o ${unassignedCode} para infraestrutura`);
+assert.equal((await call({ cookie: tech, id: unassigned.id })).ticket.department, "Infraestrutura");
+await assistantCommand(admin, `Transfira o ${unassignedCode} para setor inexistente`, randomUUID(), 404);
+
+const noteCommand = `Adicione uma nota interna no ${unassignedCode} dizendo que já testei o acesso pela VPN.`;
+const noteKey = randomUUID();
+await assistantCommand(tech, noteCommand, noteKey);
+await assistantCommand(tech, noteCommand, noteKey);
+assert.equal((await call({ cookie: tech, id: unassigned.id })).events.filter((event) => event.kind === "note").length, 1);
+assert.equal((await call({ cookie: client, id: unassigned.id })).events.filter((event) => event.kind === "note").length, 0);
+assert.match((await assistantCommand(tech, `Resuma o chamado ${unassignedCode}`)).summary.text, /Última nota interna.*testei o acesso pela VPN/);
+await assistantCommand(client, `Resuma o chamado ${unassignedCode}`, randomUUID(), 403);
+
+await call({ cookie: client, action: "comment", id: unassigned.id, body: "O cliente confirmou a falha no monitor." });
+const overdueDb = new DatabaseSync(databasePath);
+try { overdueDb.prepare("UPDATE tickets SET response_due_at=? WHERE id=?").run("2024-01-01T00:00:00Z", assisted.id); }
+finally { overdueDb.close(); }
+const attention = (await assistantCommand(tech, "Mostre meus chamados com novas respostas ou SLA vencido")).attention;
+assert(attention.tickets.some((item) => item.id === unassigned.id && item.replies));
+assert(attention.tickets.some((item) => item.id === assisted.id && item.overdue));
+await assistantCommand(client, "Mostre meus chamados com novas respostas ou SLA vencido", randomUUID(), 403);
+
+const copyEmail = `assistente-${marker}@empresa.test`;
+const preview = (await assistantCommand(tech, `Coloque ${copyEmail} em cópia no ${unassignedCode}.`)).copyPreview;
+assert.deepEqual(preview, { id: unassigned.id, email: copyEmail });
+assert.deepEqual((await call({ cookie: tech, id: unassigned.id })).copies, []);
+await call({ cookie: client, action: "assistantCopyConfirm", ...preview }, 403);
+await call({ cookie: tech, action: "assistantCopyConfirm", ...preview });
+assert.deepEqual((await call({ cookie: tech, id: unassigned.id })).copies, [copyEmail]);
+await call({ cookie: tech, action: "copyRemove", ...preview });
 const email = `teste-${marker}@tickethub.test`;
 await call({ cookie: admin, action: "person", name: "Cliente Teste", email, password: "SenhaDeTeste-123", role: "cliente" });
 const newCustomer = (await call({ action: "login", email, password: "SenhaDeTeste-123" })).cookie;

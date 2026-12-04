@@ -649,15 +649,24 @@ function PersonDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
   </Modal>;
 }
 
-type Message = { id: number; author: "assistant" | "me"; text?: string; ticket?: Ticket; command?: AssistantCommandReceipt };
+type CopyPreview = { id: number; email: string };
+type AttentionList = { tickets: { id: number; title: string; replies: boolean; overdue: boolean }[]; total: number };
+type AssistantResponse = { question: string } | { ticket: Ticket } | { commandQuestion: string }
+  | { command: AssistantCommandReceipt; reopened: boolean; commandText?: string }
+  | { summary: { id: number; text: string } } | { attention: AttentionList } | { copyPreview: CopyPreview };
+type Message = {
+  id: number; author: "assistant" | "me"; text?: string; ticket?: Ticket;
+  ticketId?: number; attention?: AttentionList; copyPreview?: CopyPreview;
+};
 const beginning: Message[] = [{ id: 0, author: "assistant", text: "O que aconteceu? Conte qual sistema ou equipamento foi afetado e o que você estava tentando fazer." }];
-const staffBeginning: Message[] = [{ id: 0, author: "assistant", text: "Você pode relatar um problema ou pedir para eu responder ou alterar o status de um chamado. Informe o código do chamado ao enviar um comando." }];
+const staffBeginning: Message[] = [{ id: 0, author: "assistant", text: "Posso abrir chamados, resumir um atendimento ou ajudar a cuidar da fila. Para agir sobre um chamado específico, envie o código junto com o pedido." }];
 const assistantPhases = {
   waiting: { label: "Aguardando seu relato", step: 0 },
   processing: { label: "Processando sua mensagem", step: 1 },
   clarifying: { label: "Aguardando mais detalhes", step: 1 },
   created: { label: "Chamado registrado", step: 2 },
   command: { label: "Comando concluído", step: -1 },
+  confirm: { label: "Aguardando confirmação", step: -1 },
   unavailable: { label: "Indisponível", step: -1 },
 } as const;
 
@@ -708,11 +717,28 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
   const latest = messages.at(-1);
   const processing = busy && latest?.author === "me";
   const phase = !enabled ? "unavailable" : processing ? "processing" : latest?.ticket ? "created"
-    : latest?.command ? "command" : context ? "clarifying" : "waiting";
+    : latest?.copyPreview ? "confirm" : latest?.ticketId || latest?.attention ? "command" : context ? "clarifying" : "waiting";
 
   useEffect(() => {
     if (area.current) area.current.scrollTop = area.current.scrollHeight;
   }, [messages, busy]);
+
+  async function confirmCopy(messageId: number, preview: CopyPreview) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api({ action: "assistantCopyConfirm", id: preview.id, email: preview.email });
+      setMessages((items) => items.map((item) => item.id === messageId ? {
+        ...item, copyPreview: undefined, ticketId: preview.id, text: `${preview.email} foi incluído em cópia no chamado ${ticketCode(preview.id)}.`,
+      } : item));
+      try { await refresh(); } catch { setError("A cópia foi adicionada. Recarregue a página para atualizar a fila."); }
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -731,7 +757,7 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
     setError("");
     onSubmitTicket();
     try {
-      const result = await api<{ question: string } | { ticket: Ticket } | { command: AssistantCommandReceipt; reopened: boolean } | { commandQuestion: string }>({
+      const result = await api<AssistantResponse>({
         action: "assistant", report, message: inputText, key: request.current.key,
       });
       const id = ++sequence.current;
@@ -740,15 +766,27 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
         setMessages((items) => [...items, { id, author: "assistant", text: result.question }]);
       } else if ("commandQuestion" in result) {
         setMessages((items) => [...items, { id, author: "assistant", text: result.commandQuestion }]);
+      } else if ("summary" in result) {
+        setMessages((items) => [...items, { id, author: "assistant", text: result.summary.text, ticketId: result.summary.id }]);
+      } else if ("attention" in result) {
+        const { attention } = result;
+        const text = attention.total === 0 ? "Nenhum chamado corresponde ao filtro."
+          : attention.total > attention.tickets.length ? `Mostrando ${attention.tickets.length} de ${attention.total} chamados.`
+            : attention.total === 1 ? "Encontrei 1 chamado." : `Encontrei ${attention.total} chamados.`;
+        setMessages((items) => [...items, { id, author: "assistant", text, attention }]);
+      } else if ("copyPreview" in result) {
+        const { copyPreview } = result;
+        const text = `Adicionar ${copyPreview.email} em cópia no chamado ${ticketCode(copyPreview.id)}? A pessoa poderá acompanhar o chamado.`;
+        setMessages((items) => [...items, { id, author: "assistant", text, copyPreview }]);
       } else if ("command" in result) {
         const { command } = result;
         const code = ticketCode(command.id);
-        const resultText = result.reopened ? `${code} foi reaberto. Status atualizado para ${command.status}.`
+        const resultText = result.commandText ?? (result.reopened ? `${code} foi reaberto. Status atualizado para ${command.status}.`
           : command.replied
           ? `Resposta publicada no chamado ${code}.${command.statusChanged ? ` Status atualizado para ${command.status}.` : ""}`
           : command.statusChanged ? `${code} agora está com status ${command.status}.`
-            : `${code} já estava com status ${command.status}.`;
-        setMessages((items) => [...items, { id, author: "assistant", text: resultText, command }]);
+            : `${code} já estava com status ${command.status}.`);
+        setMessages((items) => [...items, { id, author: "assistant", text: resultText, ticketId: command.id }]);
         try { await refresh(); } catch { setError("O comando foi concluído. Recarregue a página para atualizar a fila."); }
       } else {
         setContext("");
@@ -779,7 +817,20 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
         {messages.map((message) => <div className={`message ${message.author}`} key={message.id}>
           <small>{message.author === "assistant" ? <><Icon name="capybara" />Assistente IA</> : "Você"}</small>
           {message.text && <p>{message.text}</p>}
-          {message.command && <TicketLink id={message.command.id} onOpen={onOpen} className="chat-link">Ver chamado <Icon name="arrow" /></TicketLink>}
+          {message.ticketId && <TicketLink id={message.ticketId} onOpen={onOpen} className="chat-link">Ver chamado <Icon name="arrow" /></TicketLink>}
+          {message.attention && message.attention.tickets.length > 0 && <ul className="chat-command-results">
+            {message.attention.tickets.map((item) => <li key={item.id}>
+              <TicketLink id={item.id} onOpen={onOpen} className="chat-link">{ticketCode(item.id)} · {item.title} <Icon name="arrow" /></TicketLink>
+              <small>{[item.replies && "Nova resposta", item.overdue && "SLA vencido"].filter(Boolean).join(" · ")}</small>
+            </li>)}
+          </ul>}
+          {message.copyPreview && <div className="chat-command-actions">
+            <button type="button" className="button primary" disabled={busy} onClick={() => {
+              if (message.copyPreview) void confirmCopy(message.id, message.copyPreview);
+            }}>Confirmar cópia</button>
+            <button type="button" className="button outline" disabled={busy} onClick={() => setMessages((items) => items.map((item) => item.id === message.id
+              ? { ...item, text: "Inclusão em cópia cancelada.", copyPreview: undefined } : item))}>Cancelar</button>
+          </div>}
           {message.ticket && <TicketReceipt className="chat-receipt" ticket={message.ticket}>
             <TicketLink id={message.ticket.id} onOpen={onOpen} className="chat-link">Acompanhar chamado <Icon name="arrow" /></TicketLink>
           </TicketReceipt>}
@@ -795,10 +846,21 @@ function Assistant({ snapshot, onOpen, refresh, onSubmitTicket, onTicketCreated 
     </section>
     {staff ? <aside className="panel chat-guide"><h2>Comandos de atendimento</h2>
       <ol>
-        <li>Responda o chamado TH-0024 dizendo que o acesso foi restaurado e feche o chamado.</li>
-        <li>Coloque o chamado TH-0024 como em atendimento.</li>
-        <li>Reabra o chamado TH-0024 porque o problema voltou.</li>
+        <li>Resuma o chamado TH-0024.</li>
+        {snapshot.user.role === "tecnico" && <li>Assuma o TH-0024 para mim.</li>}
+        <li>{snapshot.user.role === "tecnico" ? "Mostre meus chamados" : "Mostre os chamados"} com novas respostas ou SLA vencido.</li>
       </ol>
+      <details className="chat-command-guide"><summary>Mais exemplos de comandos</summary>
+        <ul>
+          <li>Adicione uma nota interna no TH-0024 dizendo que testei o acesso pela VPN.</li>
+          <li>Mude a prioridade do TH-0024 para alta.</li>
+          {snapshot.user.role === "admin" && <li>Transfira o TH-0024 para Infraestrutura.</li>}
+          <li>Coloque ana@empresa.com em cópia no TH-0024.</li>
+          <li>Responda o chamado TH-0024 dizendo que o acesso foi restaurado e feche o chamado.</li>
+          <li>Coloque o TH-0024 como em atendimento.</li>
+          <li>Reabra o TH-0024 porque o problema voltou.</li>
+        </ul>
+      </details>
     </aside> : <aside className="panel chat-guide"><h2>O que incluir no relato</h2>
       <ol><li>O sistema ou equipamento afetado</li><li>O que você tentou fazer</li><li>A mensagem de erro, se houver</li></ol>
       <div className="example"><b>Exemplo</b><p>Minha VPN cai quando entro em uma reunião. Começou hoje de manhã e só acontece no notebook da empresa.</p>

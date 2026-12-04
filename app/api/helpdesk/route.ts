@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { AssistantQuotaError, assistantProvider, draftAssistantReply, field, interpret, parseDraft, readAssistantCommand, text } from "@/lib/assistant";
-import { attachmentLimits, categories, priorities, roles, statuses, ticketCopyLimit } from "@/lib/model";
-import { applyAssistantCommand, authenticate, auditLog, changePassword, changeTicketCopy, comment, confirmResolution, createCustomer, createOrganization, createPerson, createTicket, currentUser, demo, demoSession, detail, editCustomer, editOrganization, endSession, existingTicket, markTicketRead, rateTicket, readAttachment, reopenTicket, requestPasswordReset, resetPassword, savedAssistantCommand, saveContent, saveDepartment, savePolicy, sessionCookie, sessionSeconds, setAccountActive, snapshot, updateTicket } from "@/lib/store";
+import { AssistantQuotaError, assistantProvider, draftAssistantReply, field, interpret, normalizeAssistantText, parseDraft, readAssistantCommand, summarizeAssistantTicket, text } from "@/lib/assistant";
+import { attachmentLimits, categories, isOverdue, priorities, roles, statuses, ticketCode, ticketCopyLimit } from "@/lib/model";
+import { applyAssistantCommand, authenticate, auditLog, changePassword, changeTicketCopy, comment, confirmResolution, createCustomer, createOrganization, createPerson, createTicket, currentUser, demo, demoSession, detail, editCustomer, editOrganization, endSession, existingTicket, markTicketRead, rateTicket, readAttachment, reopenTicket, requestPasswordReset, resetPassword, savedAssistantCommand, saveContent, saveDepartment, savePolicy, sessionCookie, sessionSeconds, setAccountActive, snapshot, ticketControls, updateTicket } from "@/lib/store";
 
 export const runtime = "nodejs";
 
@@ -211,25 +211,60 @@ export async function POST(request: NextRequest) {
       if (!report || !key) return fail("Escreva um relato de até 3.000 caracteres");
       const message = text(data.message, 1, 3000) ?? report;
       const command = readAssistantCommand(message);
-      if (command && (user.role !== "cliente" || /\bth\s*-\s*\d+/i.test(message))) {
+      if (command && (user.role !== "cliente" || "kind" in command || /\bth\s*-\s*\d+/i.test(message))) {
         if (user.role === "cliente") return fail("Somente técnicos e administradores podem executar comandos de atendimento", 403);
         if ("question" in command) return ok({ commandQuestion: command.question });
+        if ("kind" in command) {
+          if (rateLimited(`assistantCommand:${user.id}`, 20)) return fail("Aguarde um minuto para enviar outro comando", 429);
+          if (command.kind === "attention") {
+            const now = Date.now();
+            const matches = snapshot(user).tickets.flatMap((ticket) => {
+              if (command.mine && ticket.assigneeId !== user.id) return [];
+              const replies = command.replies && ticket.unreadReply;
+              const overdue = command.overdue && isOverdue(ticket, now);
+              if (command.matchAll ? !(replies && overdue) : !(replies || overdue)) return [];
+              return [{ id: ticket.id, title: ticket.title, replies, overdue }];
+            });
+            return ok({ attention: { tickets: matches.slice(0, 10), total: matches.length } });
+          }
+          const ticket = detail(user, command.id);
+          if (!ticket) return fail("Chamado não encontrado", 404);
+          if (command.kind === "summary") return ok({ summary: { id: command.id, text: summarizeAssistantTicket(ticket) } });
+          const email = copyAddress(command.email);
+          if (!email) return fail("Informe um e-mail válido");
+          if (ticket.copies.includes(email)) return ok({ commandQuestion: `${email} já está em cópia no chamado ${ticketCode(command.id)}.` });
+          return ok({ copyPreview: { id: command.id, email } });
+        }
+        if (command.assume && user.role !== "tecnico") return fail("Somente contas de técnico podem assumir chamados", 403);
+        if (command.department && user.role !== "admin") return fail("Somente administradores podem alterar o departamento", 403);
+        const requestedDepartment = command.department;
+        const department = requestedDepartment && ticketControls(user).departments.find(
+          (entry) => normalizeAssistantText(entry.name) === normalizeAssistantText(requestedDepartment),
+        )?.name;
+        if (command.department && !department) return fail("Departamento não encontrado", 404);
+        const code = ticketCode(command.id);
+        const commandText = command.note ? `Nota interna registrada no chamado ${code}.`
+          : command.assume ? `${code} está atribuído a você e em atendimento.`
+            : command.priority ? `Prioridade de ${code} definida como ${command.priority}.`
+              : department ? `${code} está no departamento ${department}.` : undefined;
         const saved = savedAssistantCommand(user, key, message);
         if (saved === "duplicate") return fail("Já existe outro comando com este identificador", 409);
         const reopened = Boolean(command.reopenReason);
-        if (saved) return ok({ command: saved, reopened });
+        if (saved) return ok({ command: saved, reopened, commandText });
         if (rateLimited(`assistantCommand:${user.id}`, 20)) return fail("Aguarde um minuto para enviar outro comando", 429);
         const current = detail(user, command.id)?.ticket;
         if (!current) return fail("Chamado não encontrado", 404);
-        if (user.role === "tecnico" && current.assigneeId !== null && current.assigneeId !== user.id) {
+        if (!command.note && user.role === "tecnico" && current.assigneeId !== null && current.assigneeId !== user.id) {
           return fail("O chamado está atribuído a outro técnico", 403);
         }
         const reply = command.reply && !command.verbatim ? await draftAssistantReply(command.reply) : command.reply;
-        const result = applyAssistantCommand(user, { ...command, reply }, key, message);
-        if (typeof result !== "string") return ok({ command: result, reopened });
+        const result = applyAssistantCommand(user, { ...command, reply, department }, key, message);
+        if (typeof result !== "string") return ok({ command: result, reopened, commandText });
         if (result === "missing") return fail("Chamado não encontrado", 404);
         if (result === "forbidden") return fail("Você não pode alterar este chamado", 403);
         if (result === "finished") return fail("Este chamado já está finalizado", 409);
+        if (result === "unassigned") return fail("Assuma o chamado antes de mudar a prioridade", 403);
+        if (result === "department") return fail("Departamento não encontrado", 404);
         if (result === "duplicate") return fail("Já existe outro comando com este identificador", 409);
         if (result === "solution") return ok({ commandQuestion: "Para finalizar, envie o código e informe a solução na mesma mensagem. Exemplo: Responda o chamado TH-0024 dizendo que o acesso foi restaurado e feche o chamado." });
         if (result === "reopen") return fail("Envie um comando de reabertura com o motivo. Exemplo: Reabra o chamado TH-0024 porque o problema voltou.", 409);
@@ -262,12 +297,14 @@ export async function POST(request: NextRequest) {
       if (internal && user.role === "cliente") return fail("Somente a equipe pode registrar notas internas", 403);
       return comment(user, id, body, internal) ? ok({ success: true }) : fail("Chamado não encontrado", 404);
     }
+    case "assistantCopyConfirm":
     case "copyAdd":
     case "copyRemove": {
+      if (data.action === "assistantCopyConfirm" && user.role === "cliente") return fail("Somente a equipe pode confirmar cópias pelo assistente", 403);
       const id = ticketId(data.id);
       const email = copyAddress(data.email);
       if (!id || !email) return fail("Informe um e-mail válido");
-      const result = changeTicketCopy(user, id, email, data.action === "copyAdd");
+      const result = changeTicketCopy(user, id, email, data.action !== "copyRemove");
       if (result === "missing") return fail("Chamado não encontrado", 404);
       if (result === "forbidden") return fail("Seu acesso a este chamado é somente para acompanhamento", 403);
       if (result === "requester") return fail("O solicitante já acompanha este chamado", 409);
